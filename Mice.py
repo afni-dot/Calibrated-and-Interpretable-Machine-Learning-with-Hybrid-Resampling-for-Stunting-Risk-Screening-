@@ -20,16 +20,16 @@ def load_data(path):
     df = df.dropna(subset=["Y"]).reset_index(drop=True)
 
     X = df[CONTINUOUS + ORDINAL + BINARY].copy()
-    for k in (1, 2, 3):                       # one-hot imunisasi lanjutan
+    for k in (1, 2, 3):                       # one-hot booster immunization
         X[f"X12_{k}"] = (df["X12"] == k).astype(int)
     X["X12_missing"] = df["X12"].isna().astype(int)
-    for c in FLAG_COLS:                       # indikator missing
+    for c in FLAG_COLS:                       # missingness indicator
         X[f"{c}_missing"] = df[c].isna().astype(int)
     return X, df["Y"].astype(int)
 
 
 def mice_impute(X_train, X_test):
-    """MICE di-fit hanya pada data latih, lalu diterapkan ke data uji."""
+    """Fit MICE only on the training data, then apply to the test data."""
     imputer = IterativeImputer(max_iter=10, random_state=SEED)
     imputer.fit(X_train)
     categorical = [c for c in X_train.columns if c not in CONTINUOUS]
@@ -44,7 +44,7 @@ def mice_impute(X_train, X_test):
 
 
 def diagnostic(X):
-    """Tabel 6: sebelum vs sesudah MICE (seluruh data, hanya deskriptif)."""
+    """Table 6: before vs. after MICE (full dataset, descriptive only)."""
     Z, _ = mice_impute(X, X)
     rows = []
     for c in FLAG_COLS:
@@ -63,10 +63,10 @@ if __name__ == "__main__":
 
     table6 = diagnostic(X)
     print(table6.round(2).to_string(index=False))
-    table6.to_excel("tabel6_mice.xlsx", index=False)
+    table6.to_excel("table6_mice.xlsx", index=False)
 
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
     for fold, (tr, te) in enumerate(skf.split(X, y), 1):
         X_train, X_test = mice_impute(X.iloc[tr], X.iloc[te])
-        print(f"Fold {fold}: missing latih = {int(X_train.isna().sum().sum())}, "
-              f"uji = {int(X_test.isna().sum().sum())}")
+        print(f"Fold {fold}: train missing = {int(X_train.isna().sum().sum())}, "
+              f"test = {int(X_test.isna().sum().sum())}")
