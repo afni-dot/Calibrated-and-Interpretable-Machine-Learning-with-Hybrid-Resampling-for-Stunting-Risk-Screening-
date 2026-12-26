@@ -1,0 +1,140 @@
+import sys
+import warnings
+
+import numpy as np
+import pandas as pd
+from lightgbm import LGBMClassifier
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.impute import IterativeImputer
+from sklearn.metrics import (
+    accuracy_score,
+    auc,
+    balanced_accuracy_score,
+    confusion_matrix,
+    f1_score,
+    fbeta_score,
+    matthews_corrcoef,
+    precision_recall_curve,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore")
+
+N_SPLITS = 5
+RANDOM_STATE = 42
+
+CONTINUOUS_COLS = ["X1", "X2", "X3", "X8", "X10", "X15"]
+ORDINAL_COLS = ["X5", "X7", "X22"]
+BINARY_COLS = ["X4", "X6", "X9", "X11", "X13", "X14", "X16", "X17", "X18", "X19", "X20", "X21"]
+NOMINAL_MULTI_COLS = ["X12"]
+MISSING_SIGNAL_COLS = ["X2", "X3", "X4", "X5", "X6", "X7", "X22"]
+
+
+def load_and_prepare_data(df):
+    data = df.iloc[:30334, :].copy()
+    data["Y"] = pd.to_numeric(data["Y"], errors="coerce")
+    data = data.dropna(subset=["Y"]).reset_index(drop=True)
+
+    assert "Y" in data.columns
+    X = data.drop(columns=["Y"]).copy()
+    y = data["Y"].astype(int)
+    assert "Y" not in X.columns
+
+    expected_cols = CONTINUOUS_COLS + ORDINAL_COLS + BINARY_COLS + NOMINAL_MULTI_COLS
+    missing_cols = [c for c in expected_cols if c not in X.columns]
+    if missing_cols:
+        raise KeyError(f"Missing columns: {missing_cols}")
+
+    for col in CONTINUOUS_COLS + ORDINAL_COLS + BINARY_COLS:
+        X[col] = pd.to_numeric(X[col], errors="coerce")
+
+    X["X12_missing"] = X["X12"].isna().astype(int)
+    X = pd.get_dummies(X, columns=["X12"], prefix="X12")
+    x12_cols = [c for c in X.columns if c.startswith("X12_") and c != "X12_missing"]
+
+    numerical_cols = CONTINUOUS_COLS + ORDINAL_COLS
+    categorical_cols = BINARY_COLS + x12_cols + ["X12_missing"]
+
+    weights = None
+    if "w_final" in data.columns:
+        weights = pd.to_numeric(data["w_final"], errors="coerce").fillna(1.0)
+        if "w_final" in X.columns:
+            X = X.drop(columns=["w_final"])
+
+    return X.reset_index(drop=True), y.reset_index(drop=True), numerical_cols, categorical_cols, weights
+
+
+def preprocess_fold(X_train, X_test, numerical_cols, categorical_cols):
+    X_train = X_train.copy()
+    X_test = X_test.copy()
+
+    
+def compute_metrics(y_true, y_pred, y_prob, sample_weight=None):
+    cm = confusion_matrix(y_true, y_pred, sample_weight=sample_weight)
+    tn, fp, fn, tp = cm.ravel()
+    return {
+        "accuracy": accuracy_score(y_true, y_pred, sample_weight=sample_weight),
+        "balanced_accuracy": balanced_accuracy_score(y_true, y_pred, sample_weight=sample_weight),
+        "precision": precision_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+        "recall_sensitivity": recall_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+        "specificity": tn / (tn + fp) if (tn + fp) > 0 else 0.0,
+        "f1": f1_score(y_true, y_pred, zero_division=0, sample_weight=sample_weight),
+        "f2": fbeta_score(y_true, y_pred, beta=2, zero_division=0, sample_weight=sample_weight),
+        "pr_auc": compute_pr_auc(y_true, y_prob, sample_weight=sample_weight),
+        "roc_auc": roc_auc_score(y_true, y_prob, sample_weight=sample_weight),
+        "mcc": matthews_corrcoef(y_true, y_pred, sample_weight=sample_weight),
+        "confusion_matrix": cm,
+    }
+
+
+def run_base_lightgbm(df):
+    X_reset, y_reset, numerical_cols, categorical_cols, weights = load_and_prepare_data(df)
+    skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE)
+
+    fold_results = []
+    for fold_idx, (train_idx, test_idx) in enumerate(skf.split(X_reset, y_reset), start=1):
+        X_train_raw = X_reset.iloc[train_idx].copy()
+        X_test_raw = X_reset.iloc[test_idx].copy()
+        y_train = y_reset.iloc[train_idx].copy()
+        y_test = y_reset.iloc[test_idx].copy()
+
+        sw_train = None
+        sw_test = None
+        if weights is not None:
+            w_tr = weights.iloc[train_idx].to_numpy()
+            sw_train = w_tr / w_tr.mean()
+            sw_test = weights.iloc[test_idx].to_numpy()
+
+        X_train, X_test, _ = preprocess_fold(X_train_raw, X_test_raw, numerical_cols, categorical_cols)
+        common_cols = [c for c in X_train.columns if c in X_test.columns]
+        X_train, X_test = X_train[common_cols], X_test[common_cols]
+
+        base_model = LGBMClassifier(random_state=RANDOM_STATE, verbose=-1)
+        base_model.fit(X_train, y_train, sample_weight=sw_train)
+
+        y_prob = base_model.predict_proba(X_test)[:, 1]
+        y_pred = base_model.predict(X_test)
+
+        metrics = compute_metrics(y_test, y_pred, y_prob, sample_weight=sw_test)
+        metrics["fold"] = fold_idx
+        fold_results.append(metrics)
+
+    summary_df = pd.DataFrame(fold_results).drop(columns=["confusion_matrix"])
+    mean_metrics = summary_df.drop(columns=["fold"]).mean()
+
+    output_excel = "Base_Model_LightGBM_Results.xlsx"
+    with pd.ExcelWriter(output_excel, engine="openpyxl") as writer:
+        summary_df.to_excel(writer, sheet_name="Metrics_Per_Fold", index=False)
+        mean_metrics.to_frame(name="Mean").to_excel(writer, sheet_name="Mean_Metrics")
+    summary_df.to_csv("base_lightgbm_results.csv", index=False)
+    return summary_df, mean_metrics
+
+
+if __name__ == "__main__":
+    data_path = sys.argv[1] if len(sys.argv) > 1 else "data.xlsx"
+    df_input = pd.read_csv(data_path) if data_path.lower().endswith(".csv") else pd.read_excel(data_path)
+    run_base_lightgbm(df_input)
